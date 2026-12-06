@@ -1,7 +1,7 @@
 """FineTuneFleet serving tier.
 
-Six endpoints: /predict, /predict_zero_shot, /experiments, /healthz,
-/version, /metrics.
+Seven endpoints: /predict, /predict_zero_shot, /experiments,
+/latency_summary, /healthz, /version, /metrics.
 
 MEMORY IS THE WHOLE DESIGN. Render's free tier is 512 MB of RAM and 0.1
 CPU. The fine-tuned model and the zero-shot baseline are 268 MB each in
@@ -25,11 +25,12 @@ the first fetch the weights are on the container's disk, so a swap is a
 local read rather than a download.
 
 PRIVACY. No submitted message text is written to the database -- only a
-SHA-256 hash and a character count. Enforced by tests/test_privacy.py.
+SHA-256 hash and a character count. Enforced by tests/test_privacy.py and
+again, against live Postgres, by tests/test_supabase_roundtrip.py.
 
 HONESTY ABOUT LATENCY. load_ms covers acquiring a model; latency_ms covers
-the forward pass only. A first request that waits 28 seconds for a download
-is not a 28-second model.
+the forward pass only. A first request that waits 25 seconds for a download
+is not a 25-second model.
 """
 from __future__ import annotations
 
@@ -78,7 +79,7 @@ app = FastAPI(
     title="FineTuneFleet",
     description=("Fine-tuned DistilBERT vs a zero-shot NLI baseline for SMS "
                  "spam. One model resident at a time; see /metrics for swaps."),
-    version="2.0.0",
+    version="2.1.0",
 )
 
 
@@ -512,6 +513,98 @@ def experiments(limit: int = 50) -> Dict:
     except Exception as exc:
         raise HTTPException(status_code=503,
                             detail=f"experiments unavailable: {exc}")
+
+
+@app.get("/latency_summary")
+def latency_summary(environment: str = "render", limit: int = 1000) -> Dict:
+    """Aggregated latency and agreement, computed from the predictions log.
+
+    This endpoint exists because of a deliberate boundary decision. The
+    interface tier needs latency figures sourced from real traffic, but
+    `anon` -- the key a browser-facing app carries -- has no grant on
+    `predictions`, and granting one would expose the whole request log to
+    anybody who opened dev tools.
+
+    So the aggregation happens here, server-side, under service_role, and
+    only summary statistics cross the network. The UI gets the numbers it
+    needs; the raw log never leaves the data layer. A read-only key that
+    can read everything is not read-only in the sense that matters.
+
+    Returns no per-row data by design, and nothing that could identify a
+    single request.
+    """
+    try:
+        res = (supabase().table("predictions")
+               .select("latency_ms,n_chars,created_at,fine_tuned_output,"
+                       "zero_shot_output,agree,served_by_experiment_id")
+               .eq("environment", environment)
+               .order("created_at", desc=True)
+               .limit(limit).execute())
+    except Exception as exc:
+        raise HTTPException(status_code=503,
+                            detail=f"prediction log unavailable: {exc}")
+
+    rows = res.data or []
+    if not rows:
+        return {"environment": environment, "n": 0,
+                "note": ("no predictions logged for this environment yet -- "
+                         "run a batch from the Try It tab first")}
+
+    def stats(values: List[float]) -> Dict:
+        if not values:
+            return {"n": 0, "p50_ms": None, "p95_ms": None, "mean_ms": None}
+        arr = np.array(values, dtype=float)
+        return {"n": int(arr.size),
+                "p50_ms": round(float(np.percentile(arr, 50)), 2),
+                "p95_ms": round(float(np.percentile(arr, 95)), 2),
+                "mean_ms": round(float(arr.mean()), 2)}
+
+    # A row with zero_shot_output set was served by the baseline; the rest
+    # were served by the fine-tuned model. Separating them matters: the two
+    # differ by roughly an order of magnitude and averaging them together
+    # would describe neither.
+    ft = [float(r["latency_ms"]) for r in rows
+          if r.get("zero_shot_output") is None
+          and r.get("latency_ms") is not None]
+    zs = [float(r["latency_ms"]) for r in rows
+          if r.get("zero_shot_output") is not None
+          and r.get("latency_ms") is not None]
+
+    paired = [r for r in rows if r.get("agree") is not None]
+    agreed = sum(1 for r in paired if r["agree"])
+
+    chars = [int(r["n_chars"]) for r in rows if r.get("n_chars") is not None]
+    mean_chars = float(np.mean(chars)) if chars else 0.0
+
+    stamps = sorted(r["created_at"] for r in rows if r.get("created_at"))
+
+    return {
+        "environment": environment,
+        "n": len(rows),
+        "window": {"from": stamps[0] if stamps else None,
+                   "to": stamps[-1] if stamps else None},
+        "fine_tuned": stats(ft),
+        "zero_shot": stats(zs),
+        "agreement": {
+            "n": len(paired),
+            "agree": agreed,
+            "disagree": len(paired) - agreed,
+            # Disagreement rate on live traffic is the cheapest ongoing
+            # evidence that fine-tuning is still earning its keep.
+            "rate": round(agreed / len(paired), 4) if paired else None,
+        },
+        "message_size": {
+            "mean_chars": round(mean_chars, 1),
+            # ~4 characters per token is the usual rule of thumb for English.
+            # Stated here so the UI can show the assumption next to the cost
+            # figure it feeds, rather than burying it.
+            "estimated_tokens_per_message": round(mean_chars / 4.0, 1),
+            "chars_per_token_assumed": 4.0,
+        },
+        "served_by_experiment_ids": sorted(
+            {int(r["served_by_experiment_id"]) for r in rows
+             if r.get("served_by_experiment_id") is not None}),
+    }
 
 
 @app.post("/predict", response_model=PredictResponse)
