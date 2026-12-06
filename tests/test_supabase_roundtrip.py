@@ -2,10 +2,11 @@
 
 Everything else in the suite stubs the database, which is correct for
 testing the service's logic and useless for testing that the schema
-matches what the service writes. The two bugs that actually reached
-production were both of this kind: a missing GRANT, and a latency_ms
-column declared integer while the service sends 523.57. A stubbed test
-cannot catch either, because the stub accepts anything.
+matches what the service writes. The three bugs that actually reached
+production were all of this kind: a missing GRANT, a latency_ms column
+declared integer while the service sends 523.57, and a NOT NULL on
+served_by_experiment_id. A stubbed test catches none of them, because the
+stub accepts anything.
 
 Skips without credentials, so CI stays green with no secrets.
 """
@@ -31,20 +32,25 @@ def cleanup(live_client):
         "environment", MARKER).execute()
 
 
-def test_prediction_round_trip_and_join(live_client, cleanup):
-    """Write a prediction exactly as the service does, read it back, and
-    confirm it joins to the experiments row that served it.
+@pytest.fixture
+def experiment_id(live_client) -> int:
+    """The experiments row a prediction must attribute itself to.
 
-    The join is the point. A prediction log that cannot be traced to the
-    model that produced it is uninterpretable the moment a second model
-    exists in the table.
+    predictions.served_by_experiment_id is NOT NULL by design: a prediction
+    that cannot name the model which produced it is uninterpretable the
+    moment a second model exists in the table. So every test here supplies
+    a real id rather than None.
     """
-    exp = (live_client.table("experiments").select("id,name,macro_f1")
+    res = (live_client.table("experiments").select("id,name,macro_f1")
            .like("name", "finetune_best%")
            .order("created_at", desc=True).limit(1).execute())
-    assert exp.data, "no finetune_best row -- run src.finetune first"
-    exp_id = int(exp.data[0]["id"])
+    assert res.data, "no finetune_best row -- run src.finetune first"
+    return int(res.data[0]["id"])
 
+
+def test_prediction_round_trip_and_join(live_client, experiment_id, cleanup):
+    """Write a prediction exactly as the service does, read it back, and
+    confirm it joins to the experiments row that served it."""
     text = f"round trip at {time.time()}"
     row = {
         "request_hash": hashlib.sha256(text.encode()).hexdigest(),
@@ -56,7 +62,7 @@ def test_prediction_round_trip_and_join(live_client, cleanup):
         "zero_shot_confidence": 0.4258323240635247,
         "agree": False,
         "latency_ms": 523.57,
-        "served_by_experiment_id": exp_id,
+        "served_by_experiment_id": experiment_id,
         "n_chars": len(text),
         "environment": MARKER,
     }
@@ -80,11 +86,37 @@ def test_prediction_round_trip_and_join(live_client, cleanup):
     joined = got.get("experiments")
     if isinstance(joined, list):
         joined = joined[0] if joined else None
-    assert joined and int(joined["id"]) == exp_id, \
+    assert joined and int(joined["id"]) == experiment_id, \
         "prediction does not join to the experiment that served it"
 
 
-def test_stored_row_contains_no_plaintext(live_client, cleanup):
+def test_attribution_is_mandatory(live_client, cleanup):
+    """A prediction with no experiment attached must be refused.
+
+    This is the schema constraint being load-bearing rather than
+    decorative: if the service ever loses track of which model is live,
+    the insert fails loudly instead of quietly filing an orphan row.
+    """
+    from postgrest.exceptions import APIError
+
+    with pytest.raises(APIError) as exc:
+        live_client.table("predictions").insert({
+            "request_hash": hashlib.sha256(b"orphan").hexdigest(),
+            "fine_tuned_output": "ham",
+            "fine_tuned_confidence": 0.9,
+            "zero_shot_output": None,
+            "zero_shot_confidence": None,
+            "agree": None,
+            "latency_ms": 10.0,
+            "served_by_experiment_id": None,
+            "n_chars": 6,
+            "environment": MARKER,
+        }).execute()
+
+    assert "served_by_experiment_id" in str(exc.value)
+
+
+def test_stored_row_contains_no_plaintext(live_client, experiment_id, cleanup):
     """The privacy invariant, verified against the real database.
 
     tests/test_privacy.py checks what the service hands to the client
@@ -99,7 +131,7 @@ def test_stored_row_contains_no_plaintext(live_client, cleanup):
         "zero_shot_confidence": None,
         "agree": None,
         "latency_ms": 41.3,
-        "served_by_experiment_id": None,
+        "served_by_experiment_id": experiment_id,
         "n_chars": len(secret),
         "environment": MARKER,
     }).execute()
