@@ -1,13 +1,18 @@
 """Shared fixtures.
 
-The API tests never load real weights. A 268 MB download inside CI would
+The API tests never load real weights. A 139 MB download inside CI would
 make the suite slow enough that nobody runs it, and a test that nobody runs
-is worse than no test. The model is stubbed; what is under test here is the
-service's contract -- validation, error handling, privacy, degradation --
-not DistilBERT's arithmetic, which src.finetune already measured.
+is worse than no test. The models are stubbed; what is under test here is
+the service's contract -- validation, error handling, privacy, the one-slot
+registry, degradation -- not DistilBERT's arithmetic, which src.finetune
+already measured.
+
+The fakes implement the same holder interface the registry drives:
+kind / ready() / load() / unload() / predict(). When that interface changes,
+these break, which is the point.
 
 The real model is exercised by tests/test_model.py, which skips unless
-RUN_MODEL_TESTS=1 is set. Tests that need a live database skip unless
+RUN_MODEL_TESTS=1 is set. Tests needing a live database skip unless
 credentials are present, so the suite is green on a fresh clone.
 """
 from __future__ import annotations
@@ -44,28 +49,41 @@ requires_supabase = pytest.mark.skipif(
     reason="SUPABASE_URL / SUPABASE_SERVICE_KEY not set")
 
 
-class FakeFineTuned:
-    """Stands in for the fine-tuned model.
+class FakeModel:
+    """Stands in for a model holder.
 
     Classifies by a keyword rule so tests can assert on specific outputs
-    without weights. The point is the plumbing around the model, not this.
+    without weights. Mirrors the real holder interface exactly, including
+    unload(), so the one-slot registry can evict it.
     """
 
-    def __init__(self) -> None:
-        self.threshold = 0.17
+    kind = "fake"
+
+    def __init__(self, threshold: float = 0.17) -> None:
+        self.threshold = threshold
         self.max_length = 64
         self.quantized = True
         self.load_ms = 0.0
+        self.source = f"fake:{self.kind}"
+        self.fallback_reason = None
         self.loaded = False
+        self.loads = 0
+        self.unloads = 0
 
     def ready(self) -> bool:
         return self.loaded
 
     def load(self) -> float:
-        first = not self.loaded
+        if self.loaded:
+            return 0.0
         self.loaded = True
-        self.load_ms = 1234.0 if first else 0.0
+        self.loads += 1
+        self.load_ms = 1234.0
         return self.load_ms
+
+    def unload(self) -> None:
+        self.loaded = False
+        self.unloads += 1
 
     def predict(self, text: str) -> Dict:
         spam_prob = 0.98 if any(
@@ -80,10 +98,18 @@ class FakeFineTuned:
         }
 
 
-class FakeZeroShot(FakeFineTuned):
+class FakeFineTuned(FakeModel):
+    kind = "finetuned"
+
     def __init__(self) -> None:
-        super().__init__()
-        self.threshold = 0.70
+        super().__init__(threshold=0.17)
+
+
+class FakeZeroShot(FakeModel):
+    kind = "zero_shot"
+
+    def __init__(self) -> None:
+        super().__init__(threshold=0.70)
         self.template = "The purpose of this text message is {}."
         self.labels = ["to talk to someone the sender knows",
                        "to advertise a prize, product, or paid service"]
@@ -122,8 +148,8 @@ class RecordingTable:
 class RecordingClient:
     """Captures every row the service tries to write.
 
-    The privacy test reads this: whatever ends up here is exactly what would
-    have reached the database.
+    The privacy test reads this: whatever ends up here is exactly what
+    would have reached the database.
     """
 
     def __init__(self, rows: List[Dict] | None = None):
@@ -136,13 +162,15 @@ class RecordingClient:
 
 @pytest.fixture
 def api(monkeypatch):
-    """A TestClient with the models stubbed and the database recorded."""
+    """A TestClient with both models stubbed, a fresh registry, and the
+    database recorded. Returns (client, module, db)."""
     from fastapi.testclient import TestClient
 
     import api.main as m
 
     monkeypatch.setattr(m, "FT", FakeFineTuned())
     monkeypatch.setattr(m, "ZS", FakeZeroShot())
+    monkeypatch.setattr(m, "REGISTRY", m.Registry())
     monkeypatch.setattr(m, "_served_by", None)
     monkeypatch.setattr(m, "LOG_PREDICTIONS", True)
     monkeypatch.setattr(m, "ENABLE_ZERO_SHOT", False)
