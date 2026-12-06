@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      # No credentials in CI. Every test either stubs the database or skips,
+      # which is itself a check: the suite must not depend on live secrets.
+      ENVIRONMENT: ci
+      ENABLE_ZERO_SHOT: "0"
+      LOG_PREDICTIONS: "1"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install CPU torch first
+        # The default PyPI wheel for torch pulls ~2 GB of CUDA libraries that
+        # a CPU runner will never use. Installing from the CPU index first
+        # means the requirements file resolves against a wheel already present.
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch==2.4.1 --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Run tests
+        run: pytest -q
+
+      - name: Confirm no secrets are tracked
+        # Cheap, and it catches the one mistake that cannot be undone by a
+        # later commit.
+        run: |
+          ! git ls-files | grep -E '(^|/)\.env$|secrets\.toml$' || \
+            (echo "a secrets file is tracked" && exit 1)

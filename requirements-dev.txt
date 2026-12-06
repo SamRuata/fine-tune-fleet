@@ -1,0 +1,11 @@
+# Local development: fine-tuning, evaluation, and the test suite.
+-r api/requirements.txt
+# The Hugging Face Trainer needs accelerate; serving does not.
+accelerate==0.34.2
+datasets==2.21.0
+# pyarrow 18+ requires NumPy 2, which torch 2.4.1 cannot use. 17 works with both.
+pyarrow==17.0.0
+pytest==8.3.3
+httpx==0.27.2
+PyYAML==6.0.2
+matplotlib==3.9.2

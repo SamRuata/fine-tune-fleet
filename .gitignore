@@ -1,0 +1,25 @@
+# virtualenv
+.venv/
+__pycache__/
+*.pyc
+
+# secrets -- never commit
+.env
+.streamlit/secrets.toml
+
+# model weights: 268 MB fp32 / 139 MB int8, both over GitHub's 100 MB
+# limit. They live on the Hugging Face Hub instead; the API fetches them
+# by MODEL_REPO_ID at boot.
+checkpoints/
+
+# Trainer's intermediate checkpoint directories (hundreds of MB each).
+# The log files themselves are NOT ignored -- see below.
+runs/*/
+!runs/*_log.json
+
+# downloaded corpora
+data/
+
+# Deliberately NOT ignored: artifacts/*.json. Those are the measured
+# results the tests assert against and the README quotes. They are a few
+# hundred kilobytes and they are the record.
