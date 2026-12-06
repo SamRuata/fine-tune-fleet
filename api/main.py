@@ -6,10 +6,13 @@ Six endpoints: /predict, /predict_zero_shot, /experiments, /healthz,
 Three constraints drove every decision in this file.
 
 MEMORY. Render's free tier is 512 MB of RAM and 0.1 CPU. The fine-tuned
-DistilBERT is 268 MB in float32. The service downloads it from the Hugging
-Face Hub, quantizes the Linear layers to int8 (measured: 268 MB -> 139 MB,
-no measurable accuracy cost), and frees the float32 copy before serving
-anything. The spike is transient; the steady state fits.
+DistilBERT is 268 MB in float32. Converting it to int8 inside the service
+was the original design and it does not work: quantize_dynamic holds the
+float32 module and the new int8 module simultaneously, peaking near 407 MB
+before the torch runtime is counted, and the worker is OOM-killed mid
+request. So the conversion happens once, offline, in src/quantize.py, and
+the service downloads the already-quantized 139 MB artifact. The float32
+path survives as a fallback for environments with memory to spare.
 
 That is also why /predict_zero_shot is gated behind ENABLE_ZERO_SHOT. The
 NLI baseline model is another 268 MB. Both resident at once does not fit,
@@ -49,14 +52,17 @@ from pydantic import BaseModel, Field
 # ---------------------------------------------------------------------------
 MODEL_REPO_ID = os.environ.get("MODEL_REPO_ID",
                                "Imoutocon/finetunefleet-sms-spam")
+INT8_FILENAME = os.environ.get("INT8_FILENAME", "best_int8.pt")
+PREFER_INT8_ARTIFACT = os.environ.get("PREFER_INT8_ARTIFACT", "1") == "1"
+
 ZERO_SHOT_MODEL = os.environ.get("ZERO_SHOT_MODEL",
                                  "typeform/distilbert-base-uncased-mnli")
 ENABLE_ZERO_SHOT = os.environ.get("ENABLE_ZERO_SHOT", "0") == "1"
 QUANTIZE = os.environ.get("QUANTIZE", "1") == "1"
 
-# DistilBERT for sequence classification has no tied weights, so the
-# meta-device failure that broke BERT's MLM head in Topic 5 cannot occur
-# here. Still env-gated, because being wrong about that costs a deploy.
+# Only relevant on the fallback path. DistilBERT for sequence classification
+# has no tied weights, so the meta-device failure that broke BERT's MLM head
+# in Topic 5 cannot occur here. Requires the accelerate package.
 LOW_CPU_MEM = os.environ.get("LOW_CPU_MEM", "1") == "1"
 
 ENVIRONMENT = os.environ.get("ENVIRONMENT", "local")
@@ -74,7 +80,7 @@ DEFAULT_THRESHOLD = 0.5
 app = FastAPI(
     title="FineTuneFleet",
     description="Fine-tuned DistilBERT vs a zero-shot baseline for SMS spam.",
-    version="1.0.0",
+    version="1.1.0",
 )
 
 
@@ -85,9 +91,9 @@ class FineTuned:
     """The served model. Loaded once, lazily, behind a lock.
 
     Lazy because Render health-checks the port before the service is useful;
-    blocking startup on a 268 MB download risks the deploy being marked
+    blocking startup on a large download risks the deploy being marked
     failed. Locked because two simultaneous first requests would otherwise
-    both try to load, and two fp32 copies is an instant out-of-memory kill.
+    both try to load, and two copies is an instant out-of-memory kill.
     """
 
     def __init__(self) -> None:
@@ -97,6 +103,8 @@ class FineTuned:
         self.max_length = 64
         self.load_ms = 0.0
         self.quantized = False
+        self.source = None          # which path actually produced the model
+        self.fallback_reason = None
         self._lock = threading.Lock()
 
     def ready(self) -> bool:
@@ -108,26 +116,67 @@ class FineTuned:
                 return 0.0
 
             t0 = time.time()
-            from transformers import (AutoModelForSequenceClassification,
-                                      AutoTokenizer)
+            from transformers import AutoTokenizer
 
             self.tok = AutoTokenizer.from_pretrained(MODEL_REPO_ID)
-            model = AutoModelForSequenceClassification.from_pretrained(
-                MODEL_REPO_ID, low_cpu_mem_usage=LOW_CPU_MEM)
-            model.eval()
 
-            if QUANTIZE:
-                model = torch.quantization.quantize_dynamic(
-                    model, {torch.nn.Linear}, dtype=torch.qint8)
-                self.quantized = True
-            # The fp32 graph is unreachable after quantize_dynamic returns a
-            # new module; collecting here is what actually returns the memory.
-            gc.collect()
+            model = None
+            if PREFER_INT8_ARTIFACT:
+                model = self._load_int8_artifact()
+            if model is None:
+                model = self._load_and_quantize()
 
             self.model = model
             self._load_serving_config()
             self.load_ms = (time.time() - t0) * 1000
             return self.load_ms
+
+    def _load_int8_artifact(self):
+        """Preferred path: download the already-quantized module.
+
+        Nothing float32 is ever materialised, so peak memory is roughly the
+        139 MB of int8 weights. This is what makes a 512 MB instance viable.
+        """
+        try:
+            from huggingface_hub import hf_hub_download
+
+            path = hf_hub_download(MODEL_REPO_ID, INT8_FILENAME)
+            # weights_only=False because this is a pickled nn.Module, not a
+            # state dict. The file is one we produced and published; it is
+            # not untrusted input.
+            model = torch.load(path, map_location="cpu", weights_only=False)
+            model.eval()
+            self.quantized = True
+            self.source = f"int8-artifact:{INT8_FILENAME}"
+            gc.collect()
+            return model
+        except Exception as exc:
+            # Version drift between the writer and this runtime lands here.
+            # Degrade to slow rather than broken, and say so in /version.
+            self.fallback_reason = f"{type(exc).__name__}: {exc}"
+            return None
+
+    def _load_and_quantize(self):
+        """Fallback: fetch float32 and convert in process.
+
+        Needs roughly 400 MB of headroom during the conversion. Fine on a
+        laptop or a paid instance; this is the path that gets OOM-killed on
+        a 512 MB box, which is why it is not the default.
+        """
+        from transformers import AutoModelForSequenceClassification
+
+        model = AutoModelForSequenceClassification.from_pretrained(
+            MODEL_REPO_ID, low_cpu_mem_usage=LOW_CPU_MEM)
+        model.eval()
+        self.source = "fp32-from-hub"
+
+        if QUANTIZE:
+            model = torch.quantization.quantize_dynamic(
+                model, {torch.nn.Linear}, dtype=torch.qint8)
+            self.quantized = True
+            self.source = "fp32-from-hub+quantized-in-process"
+        gc.collect()
+        return model
 
     def _load_serving_config(self) -> None:
         """Fetch the operating point that was chosen on validation.
@@ -332,6 +381,7 @@ def healthz() -> Dict:
     return {
         "status": "ok",
         "model_loaded": FT.ready(),
+        "model_source": FT.source,
         "zero_shot_enabled": ENABLE_ZERO_SHOT,
         "zero_shot_loaded": ZS.ready(),
         "environment": ENVIRONMENT,
@@ -345,6 +395,9 @@ def version() -> Dict:
         "service": "FineTuneFleet",
         "version": app.version,
         "model_repo": MODEL_REPO_ID,
+        "model_source": FT.source,
+        "int8_artifact_preferred": PREFER_INT8_ARTIFACT,
+        "fallback_reason": FT.fallback_reason,
         "quantized": FT.quantized,
         "threshold": FT.threshold if FT.ready() else None,
         "max_length": FT.max_length,
@@ -520,7 +573,6 @@ def predict_zero_shot(req: PredictRequest) -> Dict:
             "cold_start": cold, "environment": ENVIRONMENT,
             "fine_tuned_label": ft_out["label"] if ft_out else None,
             "agree": (ft_out["label"] == zs_out["label"]) if ft_out else None}
-
 
 
 @app.get("/", include_in_schema=False)
