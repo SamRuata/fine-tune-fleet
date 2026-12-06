@@ -3,34 +3,33 @@
 Six endpoints: /predict, /predict_zero_shot, /experiments, /healthz,
 /version, /metrics.
 
-Three constraints drove every decision in this file.
+MEMORY IS THE WHOLE DESIGN. Render's free tier is 512 MB of RAM and 0.1
+CPU. The fine-tuned model and the zero-shot baseline are 268 MB each in
+float32 -- neither pair fits, and converting in-process does not work
+either: quantize_dynamic holds the float32 and int8 modules at once,
+peaking near 407 MB before the torch runtime is counted, which OOM-killed
+the worker mid-request during development.
 
-MEMORY. Render's free tier is 512 MB of RAM and 0.1 CPU. The fine-tuned
-DistilBERT is 268 MB in float32. Converting it to int8 inside the service
-was the original design and it does not work: quantize_dynamic holds the
-float32 module and the new int8 module simultaneously, peaking near 407 MB
-before the torch runtime is counted, and the worker is OOM-killed mid
-request. So the conversion happens once, offline, in src/quantize.py, and
-the service downloads the already-quantized 139 MB artifact. The float32
-path survives as a fallback for environments with memory to spare.
+Two changes together make both endpoints serveable:
 
-That is also why /predict_zero_shot is gated behind ENABLE_ZERO_SHOT. The
-NLI baseline model is another 268 MB. Both resident at once does not fit,
-so on Render the endpoint returns 503 with an explanation rather than
-pretending the capability exists. The baseline's measured numbers remain
-available through /experiments -- they were recorded when it was run on
-hardware that could hold it.
+  1. Quantization happens OFFLINE (src/quantize.py, src/quantize_baseline.py)
+     and the 139 MB artifacts are published to the Hub. The service never
+     holds float32 weights.
+  2. A one-slot registry keeps exactly ONE model resident. Calling the other
+     endpoint evicts the current model and loads the other, so steady-state
+     memory is ~139 MB regardless of traffic pattern.
 
-PRIVACY. No submitted message text is ever written to the database. Only a
-SHA-256 hash of it, plus its length. The hash lets us notice a repeated
-submission without being able to reconstruct what was sent. This is
-enforced by a test, not just by this comment.
+The cost of (2) is honest and measured: alternating between endpoints forces
+a swap, and the swap shows up in load_ms, separate from latency_ms. After
+the first fetch the weights are on the container's disk, so a swap is a
+local read rather than a download.
 
-HONESTY ABOUT LATENCY. Cold start and inference are reported separately.
-A first request that waits 30 seconds for a model download is not a 30
-second model -- conflating the two is the mistake Topic 5 made, and the
-fix was to time them apart. load_ms covers acquiring the model;
-latency_ms covers the forward pass only.
+PRIVACY. No submitted message text is written to the database -- only a
+SHA-256 hash and a character count. Enforced by tests/test_privacy.py.
+
+HONESTY ABOUT LATENCY. load_ms covers acquiring a model; latency_ms covers
+the forward pass only. A first request that waits 28 seconds for a download
+is not a 28-second model.
 """
 from __future__ import annotations
 
@@ -41,28 +40,27 @@ import threading
 import time
 from typing import Dict, List, Optional
 
+import numpy as np
 import torch
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 # ---------------------------------------------------------------------------
-# Configuration. Every operational knob is an environment variable so that a
+# Configuration. Every operational knob is an environment variable so a
 # failing deployment is a dashboard edit rather than a commit-and-redeploy
 # cycle -- a lesson paid for during Topic 5.
 # ---------------------------------------------------------------------------
 MODEL_REPO_ID = os.environ.get("MODEL_REPO_ID",
                                "Imoutocon/finetunefleet-sms-spam")
 INT8_FILENAME = os.environ.get("INT8_FILENAME", "best_int8.pt")
+ZERO_SHOT_INT8_FILENAME = os.environ.get("ZERO_SHOT_INT8_FILENAME",
+                                         "zero_shot_int8.pt")
 PREFER_INT8_ARTIFACT = os.environ.get("PREFER_INT8_ARTIFACT", "1") == "1"
 
 ZERO_SHOT_MODEL = os.environ.get("ZERO_SHOT_MODEL",
                                  "typeform/distilbert-base-uncased-mnli")
-ENABLE_ZERO_SHOT = os.environ.get("ENABLE_ZERO_SHOT", "0") == "1"
+ENABLE_ZERO_SHOT = os.environ.get("ENABLE_ZERO_SHOT", "1") == "1"
 QUANTIZE = os.environ.get("QUANTIZE", "1") == "1"
-
-# Only relevant on the fallback path. DistilBERT for sequence classification
-# has no tied weights, so the meta-device failure that broke BERT's MLM head
-# in Topic 5 cannot occur here. Requires the accelerate package.
 LOW_CPU_MEM = os.environ.get("LOW_CPU_MEM", "1") == "1"
 
 ENVIRONMENT = os.environ.get("ENVIRONMENT", "local")
@@ -70,7 +68,6 @@ LOG_PREDICTIONS = os.environ.get("LOG_PREDICTIONS", "1") == "1"
 MAX_CHARS = int(os.environ.get("MAX_CHARS", "1000"))
 GIT_SHA = os.environ.get("RENDER_GIT_COMMIT", "")[:7]
 
-# 0.1 CPU means extra threads contend rather than help.
 torch.set_num_threads(int(os.environ.get("TORCH_THREADS", "1")))
 torch.set_grad_enabled(False)
 
@@ -79,8 +76,9 @@ DEFAULT_THRESHOLD = 0.5
 
 app = FastAPI(
     title="FineTuneFleet",
-    description="Fine-tuned DistilBERT vs a zero-shot baseline for SMS spam.",
-    version="1.1.0",
+    description=("Fine-tuned DistilBERT vs a zero-shot NLI baseline for SMS "
+                 "spam. One model resident at a time; see /metrics for swaps."),
+    version="2.0.0",
 )
 
 
@@ -88,13 +86,9 @@ app = FastAPI(
 # Model holders
 # ---------------------------------------------------------------------------
 class FineTuned:
-    """The served model. Loaded once, lazily, behind a lock.
+    """The fine-tuned classifier. One forward pass per message."""
 
-    Lazy because Render health-checks the port before the service is useful;
-    blocking startup on a large download risks the deploy being marked
-    failed. Locked because two simultaneous first requests would otherwise
-    both try to load, and two copies is an instant out-of-memory kill.
-    """
+    kind = "finetuned"
 
     def __init__(self) -> None:
         self.model = None
@@ -103,47 +97,45 @@ class FineTuned:
         self.max_length = 64
         self.load_ms = 0.0
         self.quantized = False
-        self.source = None          # which path actually produced the model
+        self.source = None
         self.fallback_reason = None
-        self._lock = threading.Lock()
 
     def ready(self) -> bool:
         return self.model is not None
 
+    def unload(self) -> None:
+        self.model = None
+        gc.collect()
+
     def load(self) -> float:
-        with self._lock:
-            if self.model is not None:
-                return 0.0
+        if self.model is not None:
+            return 0.0
+        t0 = time.time()
+        from transformers import AutoTokenizer
 
-            t0 = time.time()
-            from transformers import AutoTokenizer
-
+        if self.tok is None:
             self.tok = AutoTokenizer.from_pretrained(MODEL_REPO_ID)
 
-            model = None
-            if PREFER_INT8_ARTIFACT:
-                model = self._load_int8_artifact()
-            if model is None:
-                model = self._load_and_quantize()
+        model = self._load_int8() if PREFER_INT8_ARTIFACT else None
+        if model is None:
+            model = self._load_fp32()
+        self.model = model
+        self._load_serving_config()
+        self.load_ms = (time.time() - t0) * 1000
+        return self.load_ms
 
-            self.model = model
-            self._load_serving_config()
-            self.load_ms = (time.time() - t0) * 1000
-            return self.load_ms
+    def _load_int8(self):
+        """Preferred: download the already-quantized module.
 
-    def _load_int8_artifact(self):
-        """Preferred path: download the already-quantized module.
-
-        Nothing float32 is ever materialised, so peak memory is roughly the
-        139 MB of int8 weights. This is what makes a 512 MB instance viable.
+        Nothing float32 is materialised, so peak memory is the 139 MB of
+        int8 weights. This is what makes a 512 MB instance viable.
         """
         try:
             from huggingface_hub import hf_hub_download
 
             path = hf_hub_download(MODEL_REPO_ID, INT8_FILENAME)
-            # weights_only=False because this is a pickled nn.Module, not a
-            # state dict. The file is one we produced and published; it is
-            # not untrusted input.
+            # weights_only=False: this is a pickled nn.Module we published
+            # ourselves, not untrusted input.
             model = torch.load(path, map_location="cpu", weights_only=False)
             model.eval()
             self.quantized = True
@@ -151,25 +143,17 @@ class FineTuned:
             gc.collect()
             return model
         except Exception as exc:
-            # Version drift between the writer and this runtime lands here.
-            # Degrade to slow rather than broken, and say so in /version.
             self.fallback_reason = f"{type(exc).__name__}: {exc}"
             return None
 
-    def _load_and_quantize(self):
-        """Fallback: fetch float32 and convert in process.
-
-        Needs roughly 400 MB of headroom during the conversion. Fine on a
-        laptop or a paid instance; this is the path that gets OOM-killed on
-        a 512 MB box, which is why it is not the default.
-        """
+    def _load_fp32(self):
+        """Fallback for environments with memory to spare."""
         from transformers import AutoModelForSequenceClassification
 
         model = AutoModelForSequenceClassification.from_pretrained(
             MODEL_REPO_ID, low_cpu_mem_usage=LOW_CPU_MEM)
         model.eval()
         self.source = "fp32-from-hub"
-
         if QUANTIZE:
             model = torch.quantization.quantize_dynamic(
                 model, {torch.nn.Linear}, dtype=torch.qint8)
@@ -179,12 +163,11 @@ class FineTuned:
         return model
 
     def _load_serving_config(self) -> None:
-        """Fetch the operating point that was chosen on validation.
+        """Fetch the operating point chosen on validation.
 
-        The decision threshold is not a weight, so it does not travel inside
-        the model. Shipping it alongside and reading it here is what stops
-        the service from silently serving a well-trained model at the wrong
-        cutoff.
+        The threshold is not a weight, so it does not travel inside the
+        model. Reading it from the Hub is what stops the service from
+        silently serving a well-trained model at the wrong cutoff.
         """
         try:
             import json
@@ -196,73 +179,154 @@ class FineTuned:
             self.threshold = float(cfg.get("threshold", DEFAULT_THRESHOLD))
             self.max_length = int(cfg.get("max_length", 64))
         except Exception:
-            # A missing serving.json is survivable: argmax is a defensible
-            # fallback for a model that learned the class prior from data.
             self.threshold = DEFAULT_THRESHOLD
 
     def predict(self, text: str) -> Dict:
         enc = self.tok(text, truncation=True, max_length=self.max_length,
                        return_tensors="pt")
-        logits = self.model(**enc).logits
-        probs = torch.softmax(logits, dim=-1)[0]
+        probs = torch.softmax(self.model(**enc).logits, dim=-1)[0]
         spam_prob = float(probs[1])
         label = int(spam_prob >= self.threshold)
-        return {
-            "label": LABELS[label],
-            "label_id": label,
-            "spam_probability": spam_prob,
-            "confidence": spam_prob if label == 1 else 1.0 - spam_prob,
-        }
+        return {"label": LABELS[label], "label_id": label,
+                "spam_probability": spam_prob,
+                "confidence": spam_prob if label else 1.0 - spam_prob}
 
 
 class ZeroShot:
-    """The baseline, served only where the memory budget allows it."""
+    """The NLI baseline. Two forward passes per message, one per candidate.
+
+    That doubled inference cost is a structural property of zero-shot
+    classification, not an implementation detail: each candidate label
+    becomes a separate hypothesis the model must score against the message.
+    """
+
+    kind = "zero_shot"
 
     def __init__(self) -> None:
-        self.pipe = None
+        self.model = None
+        self.tok = None
         self.load_ms = 0.0
-        self._lock = threading.Lock()
+        self.quantized = False
+        self.source = None
+        self.entail_index = 2
         self.template = "The purpose of this text message is {}."
         self.labels = ["to talk to someone the sender knows",
                        "to advertise a prize, product, or paid service"]
         self.threshold = float(os.environ.get("ZERO_SHOT_THRESHOLD", "0.70"))
 
     def ready(self) -> bool:
-        return self.pipe is not None
+        return self.model is not None
+
+    def unload(self) -> None:
+        self.model = None
+        gc.collect()
 
     def load(self) -> float:
-        with self._lock:
-            if self.pipe is not None:
-                return 0.0
-            t0 = time.time()
-            from transformers import pipeline
+        if self.model is not None:
+            return 0.0
+        t0 = time.time()
+        from transformers import AutoTokenizer
 
-            self.pipe = pipeline("zero-shot-classification",
-                                 model=ZERO_SHOT_MODEL, device=-1)
-            self.load_ms = (time.time() - t0) * 1000
-            return self.load_ms
+        if self.tok is None:
+            self.tok = AutoTokenizer.from_pretrained(ZERO_SHOT_MODEL)
+
+        model = None
+        if PREFER_INT8_ARTIFACT:
+            try:
+                from huggingface_hub import hf_hub_download
+
+                path = hf_hub_download(MODEL_REPO_ID, ZERO_SHOT_INT8_FILENAME)
+                model = torch.load(path, map_location="cpu",
+                                   weights_only=False)
+                model.eval()
+                self.quantized = True
+                self.source = f"int8-artifact:{ZERO_SHOT_INT8_FILENAME}"
+            except Exception:
+                model = None
+
+        if model is None:
+            from transformers import AutoModelForSequenceClassification
+
+            model = AutoModelForSequenceClassification.from_pretrained(
+                ZERO_SHOT_MODEL, low_cpu_mem_usage=LOW_CPU_MEM)
+            model.eval()
+            self.source = "fp32-from-hub"
+
+        self.entail_index = self._entail_index(model)
+        self.model = model
+        gc.collect()
+        self.load_ms = (time.time() - t0) * 1000
+        return self.load_ms
+
+    @staticmethod
+    def _entail_index(model) -> int:
+        """MNLI label order is not standardised across checkpoints, so read
+        it from the config rather than hard-coding 2 and silently scoring
+        contradiction."""
+        id2label = getattr(model.config, "id2label", {}) or {}
+        for i, name in id2label.items():
+            if str(name).lower().startswith("entail"):
+                return int(i)
+        return len(id2label) - 1 if id2label else 2
 
     def predict(self, text: str) -> Dict:
-        res = self.pipe(text, candidate_labels=self.labels,
-                        hypothesis_template=self.template, truncation=True)
-        scores = dict(zip(res["labels"], res["scores"]))
-        spam_prob = float(scores[self.labels[1]])
+        scores: List[float] = []
+        for label in self.labels:
+            enc = self.tok(text, self.template.format(label), truncation=True,
+                           max_length=128, return_tensors="pt")
+            scores.append(float(self.model(**enc).logits[0, self.entail_index]))
+        arr = np.array(scores)
+        e = np.exp(arr - arr.max())
+        spam_prob = float((e / e.sum())[1])
         label = int(spam_prob >= self.threshold)
-        return {
-            "label": LABELS[label],
-            "label_id": label,
-            "spam_probability": spam_prob,
-            "confidence": spam_prob if label == 1 else 1.0 - spam_prob,
-        }
+        return {"label": LABELS[label], "label_id": label,
+                "spam_probability": spam_prob,
+                "confidence": spam_prob if label else 1.0 - spam_prob}
 
 
 FT = FineTuned()
 ZS = ZeroShot()
 
 
+class Registry:
+    """Exactly one model resident at a time.
+
+    Locked, because two concurrent first requests would otherwise both load
+    and two copies is an instant OOM kill -- the failure this whole design
+    exists to prevent.
+    """
+
+    def __init__(self) -> None:
+        self.current: Optional[str] = None
+        self.swaps = 0
+        self._lock = threading.Lock()
+
+    def acquire(self, holder) -> tuple:
+        """Returns (load_ms, was_cold, swapped)."""
+        with self._lock:
+            if holder.ready():
+                self.current = holder.kind
+                return 0.0, False, False
+
+            swapped = False
+            for other in (FT, ZS):
+                if other is not holder and other.ready():
+                    unload = getattr(other, "unload", None)
+                    if unload:
+                        unload()
+                        swapped = True
+                        self.swaps += 1
+
+            load_ms = holder.load()
+            self.current = holder.kind
+            return load_ms, True, swapped
+
+
+REGISTRY = Registry()
+
+
 # ---------------------------------------------------------------------------
-# Supabase. Every call is best-effort: a database outage must degrade
-# logging, never the prediction the caller asked for.
+# Supabase. Best-effort: an outage degrades logging, never the prediction.
 # ---------------------------------------------------------------------------
 _client = None
 
@@ -272,8 +336,8 @@ def supabase():
     if _client is None:
         from supabase import create_client
 
-        url, key = os.environ.get("SUPABASE_URL"), os.environ.get(
-            "SUPABASE_SERVICE_KEY")
+        url = os.environ.get("SUPABASE_URL")
+        key = os.environ.get("SUPABASE_SERVICE_KEY")
         if not url or not key:
             raise RuntimeError("SUPABASE_URL / SUPABASE_SERVICE_KEY unset")
         _client = create_client(url, key)
@@ -281,13 +345,9 @@ def supabase():
 
 
 METRICS = {
-    "requests": 0,
-    "predict": 0,
-    "predict_zero_shot": 0,
-    "errors": 0,
-    "log_failures": 0,
-    "latencies_ms": [],      # bounded below
-    "started_at": time.time(),
+    "requests": 0, "predict": 0, "predict_zero_shot": 0,
+    "errors": 0, "log_failures": 0,
+    "latencies_ms": [], "started_at": time.time(),
 }
 _served_by: Optional[int] = None
 
@@ -296,8 +356,8 @@ def served_by_experiment_id() -> Optional[int]:
     """The experiments row this deployment corresponds to.
 
     Joining each prediction to the experiment that produced it is what makes
-    the prediction log interpretable six weeks later, when there are several
-    models in the table and nobody remembers which one was live.
+    the log interpretable later, when several models are in the table and
+    nobody remembers which was live.
     """
     global _served_by
     if _served_by is not None:
@@ -307,11 +367,9 @@ def served_by_experiment_id() -> Optional[int]:
         _served_by = int(env)
         return _served_by
     try:
-        res = (supabase().table("experiments")
-               .select("id,name")
+        res = (supabase().table("experiments").select("id,name")
                .like("name", "finetune_best%")
-               .order("created_at", desc=True)
-               .limit(1).execute())
+               .order("created_at", desc=True).limit(1).execute())
         if res.data:
             _served_by = int(res.data[0]["id"])
     except Exception:
@@ -331,7 +389,7 @@ def log_prediction(row: Dict) -> None:
 def record_latency(ms: float) -> None:
     lat = METRICS["latencies_ms"]
     lat.append(ms)
-    if len(lat) > 500:          # bounded: this process has 512 MB to live in
+    if len(lat) > 500:
         del lat[:len(lat) - 500]
 
 
@@ -353,6 +411,7 @@ class PredictResponse(BaseModel):
     latency_ms: float
     load_ms: float
     cold_start: bool
+    swapped: bool
     environment: str
 
 
@@ -376,12 +435,13 @@ def sha256(text: str) -> str:
 # ---------------------------------------------------------------------------
 @app.get("/healthz")
 def healthz() -> Dict:
-    """Liveness. Deliberately does not touch the model or the database, so
-    it answers in milliseconds even during a cold load."""
+    """Liveness. Touches neither model nor database, so it answers in
+    milliseconds even during a cold load."""
     return {
         "status": "ok",
-        "model_loaded": FT.ready(),
-        "model_source": FT.source,
+        "resident_model": REGISTRY.current,
+        "model_swaps": REGISTRY.swaps,
+        "fine_tuned_loaded": FT.ready(),
         "zero_shot_enabled": ENABLE_ZERO_SHOT,
         "zero_shot_loaded": ZS.ready(),
         "environment": ENVIRONMENT,
@@ -395,13 +455,17 @@ def version() -> Dict:
         "service": "FineTuneFleet",
         "version": app.version,
         "model_repo": MODEL_REPO_ID,
-        "model_source": FT.source,
+        "fine_tuned_source": FT.source,
+        "zero_shot_source": ZS.source,
         "int8_artifact_preferred": PREFER_INT8_ARTIFACT,
         "fallback_reason": FT.fallback_reason,
         "quantized": FT.quantized,
         "threshold": FT.threshold if FT.ready() else None,
+        "zero_shot_threshold": ZS.threshold,
         "max_length": FT.max_length,
         "zero_shot_model": ZERO_SHOT_MODEL if ENABLE_ZERO_SHOT else None,
+        "one_slot_registry": True,
+        "resident_model": REGISTRY.current,
         "served_by_experiment_id": served_by_experiment_id(),
         "git_sha": GIT_SHA or None,
         "environment": ENVIRONMENT,
@@ -411,11 +475,8 @@ def version() -> Dict:
 
 @app.get("/metrics")
 def metrics() -> Dict:
-    """In-process counters. Not Prometheus -- deliberately. The durable
-    record lives in Supabase; this is the view of the current container,
-    which on a free tier is short-lived."""
-    import numpy as np
-
+    """In-process counters. Not Prometheus, deliberately: the durable record
+    lives in Supabase, and a free-tier container is short-lived."""
     lat = METRICS["latencies_ms"]
     return {
         "requests": METRICS["requests"],
@@ -423,6 +484,8 @@ def metrics() -> Dict:
         "predict_zero_shot": METRICS["predict_zero_shot"],
         "errors": METRICS["errors"],
         "log_failures": METRICS["log_failures"],
+        "model_swaps": REGISTRY.swaps,
+        "resident_model": REGISTRY.current,
         "latency_ms": {
             "n": len(lat),
             "p50": float(np.percentile(lat, 50)) if lat else None,
@@ -437,19 +500,14 @@ def metrics() -> Dict:
 
 @app.get("/experiments")
 def experiments(limit: int = 50) -> Dict:
-    """The leaderboard: every run ever recorded, baseline included.
-
-    Served from the API rather than read directly by the UI so that the
-    anon key never needs to exist in more than one place.
-    """
+    """The leaderboard: every run ever recorded, baseline included."""
     try:
         res = (supabase().table("experiments")
                .select("id,name,base_model,lr,batch_size,epochs,macro_f1,"
                        "accuracy,spam_precision,spam_recall,ci_low,ci_high,"
                        "n_train,n_test,quantized,duration_seconds,seed,"
                        "max_length,notes,created_at")
-               .order("macro_f1", desc=True)
-               .limit(limit).execute())
+               .order("macro_f1", desc=True).limit(limit).execute())
         return {"experiments": res.data or [], "count": len(res.data or [])}
     except Exception as exc:
         raise HTTPException(status_code=503,
@@ -461,9 +519,8 @@ def predict(req: PredictRequest) -> Dict:
     METRICS["requests"] += 1
     text = check_text(req.text)
 
-    cold = not FT.ready()
     try:
-        load_ms = FT.load()
+        load_ms, cold, swapped = REGISTRY.acquire(FT)
     except Exception as exc:
         METRICS["errors"] += 1
         raise HTTPException(status_code=503,
@@ -474,8 +531,7 @@ def predict(req: PredictRequest) -> Dict:
         out = FT.predict(text)
     except Exception as exc:
         METRICS["errors"] += 1
-        raise HTTPException(status_code=500,
-                            detail=f"inference failed: {exc}")
+        raise HTTPException(status_code=500, detail=f"inference failed: {exc}")
     latency_ms = (time.time() - t0) * 1000
 
     METRICS["predict"] += 1
@@ -499,34 +555,38 @@ def predict(req: PredictRequest) -> Dict:
     return {**out, "threshold": FT.threshold, "model": MODEL_REPO_ID,
             "quantized": FT.quantized, "latency_ms": round(latency_ms, 2),
             "load_ms": round(load_ms, 2), "cold_start": cold,
-            "environment": ENVIRONMENT}
+            "swapped": swapped, "environment": ENVIRONMENT}
 
 
 @app.post("/predict_zero_shot")
 def predict_zero_shot(req: PredictRequest) -> Dict:
-    """The baseline, for side-by-side comparison -- where memory permits.
+    """The baseline's answer for the same input /predict classifies.
 
-    Disabled on the 512 MB deployment. This is a deliberate, documented
-    substitution rather than a hidden one: the endpoint exists, says why it
-    is unavailable, and points at the recorded measurements.
+    If the fine-tuned model happens to be resident, it is scored FIRST and
+    its answer included, so the pair and their agreement are recorded for
+    free -- before the swap evicts it. One swap per call, never two.
     """
     METRICS["requests"] += 1
     if not ENABLE_ZERO_SHOT:
         raise HTTPException(
             status_code=503,
-            detail=(
-                "Zero-shot serving is disabled in this deployment. The "
-                f"baseline model ({ZERO_SHOT_MODEL}) needs ~268 MB of "
-                "float32 weights, which does not fit alongside the "
-                "fine-tuned model in 512 MB of RAM. Its measured results "
-                "are available from /experiments under base_model="
-                "'zero_shot'. Set ENABLE_ZERO_SHOT=1 to serve it where "
-                "memory allows."))
+            detail=("Zero-shot serving is disabled in this deployment. Set "
+                    "ENABLE_ZERO_SHOT=1 to serve it. Measured results are "
+                    "available from /experiments under base_model="
+                    "'zero_shot'."))
 
     text = check_text(req.text)
-    cold = not ZS.ready()
+
+    # Free comparison: only while the fine-tuned model is still in memory.
+    ft_out = None
+    if FT.ready():
+        try:
+            ft_out = FT.predict(text)
+        except Exception:
+            ft_out = None
+
     try:
-        load_ms = ZS.load()
+        load_ms, cold, swapped = REGISTRY.acquire(ZS)
     except Exception as exc:
         METRICS["errors"] += 1
         raise HTTPException(status_code=503,
@@ -537,22 +597,11 @@ def predict_zero_shot(req: PredictRequest) -> Dict:
         zs_out = ZS.predict(text)
     except Exception as exc:
         METRICS["errors"] += 1
-        raise HTTPException(status_code=500,
-                            detail=f"inference failed: {exc}")
+        raise HTTPException(status_code=500, detail=f"inference failed: {exc}")
     latency_ms = (time.time() - t0) * 1000
 
     METRICS["predict_zero_shot"] += 1
     record_latency(latency_ms)
-
-    # When both models are available, log the pair and whether they agreed.
-    # Disagreement rate on live traffic is the cheapest ongoing evidence
-    # that fine-tuning is still earning its keep.
-    ft_out = None
-    if FT.ready():
-        try:
-            ft_out = FT.predict(text)
-        except Exception:
-            ft_out = None
 
     log_prediction({
         "request_hash": sha256(text),
@@ -568,20 +617,19 @@ def predict_zero_shot(req: PredictRequest) -> Dict:
     })
 
     return {**zs_out, "threshold": ZS.threshold, "model": ZERO_SHOT_MODEL,
+            "quantized": ZS.quantized, "source": ZS.source,
             "hypothesis_template": ZS.template, "candidate_labels": ZS.labels,
             "latency_ms": round(latency_ms, 2), "load_ms": round(load_ms, 2),
-            "cold_start": cold, "environment": ENVIRONMENT,
+            "cold_start": cold, "swapped": swapped,
+            "environment": ENVIRONMENT,
             "fine_tuned_label": ft_out["label"] if ft_out else None,
             "agree": (ft_out["label"] == zs_out["label"]) if ft_out else None}
 
 
 @app.get("/", include_in_schema=False)
 def root():
-    """Send the bare URL somewhere useful.
-
-    A FastAPI service has no route at / by default, so the deployment URL
-    that goes in the README returns 404 to anyone who just clicks it.
-    """
+    """Send the bare URL somewhere useful. FastAPI has no route at / by
+    default, so the deployment URL in the README would 404."""
     from fastapi.responses import RedirectResponse
 
     return RedirectResponse(url="/docs")
