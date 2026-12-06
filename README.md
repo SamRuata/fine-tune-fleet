@@ -13,7 +13,7 @@ A fine-tuned DistilBERT SMS spam classifier, measured against a zero-shot baseli
 | **Render (API)** | https://fine-tune-fleet.onrender.com — interactive docs at [`/docs`](https://fine-tune-fleet.onrender.com/docs) |
 | **Supabase project reference** | `krtzvhgmduagjwgohlyn` |
 | **Published model + model card** | https://huggingface.co/Imoutocon/finetunefleet-sms-spam |
-| **Product presentation (video)** | *[PASTE VIDEO LINK HERE]* |
+| **Product presentation (video)** | https://youtu.be/J-EIA4m8yHw |
 | **Engineering report** | [below, in this README](#engineering-report) |
 
 ---
@@ -491,7 +491,7 @@ The most common way to withhold good in engineering is not refusing to build but
 
 The good owed to a reader of this report is an accurate picture of what was measured and how much confidence it supports. The good owed to the subscriber whose message passes through this model is a filter that does not quietly discard their mail, an operator who can move the threshold when it does, and a system that does not retain what they wrote. None of those were required by the rubric. All of them were within the power of this project to act on, which by this verse is the whole of the obligation.
 
-*(Report: ~990 words)*
+
 
 ---
 
