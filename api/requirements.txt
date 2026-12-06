@@ -5,5 +5,9 @@ torch==2.4.1
 numpy==1.26.4
 transformers==4.44.2
 huggingface_hub==0.24.6
+# Required by low_cpu_mem_usage=True, which loads weights straight into
+# their final tensors instead of materialising the model twice. Without it
+# the fp32 load peaks near 536 MB on a 512 MB instance.
+accelerate==0.34.2
 supabase==2.7.4
 python-dotenv==1.0.1
