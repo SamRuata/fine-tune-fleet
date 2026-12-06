@@ -520,3 +520,16 @@ def predict_zero_shot(req: PredictRequest) -> Dict:
             "cold_start": cold, "environment": ENVIRONMENT,
             "fine_tuned_label": ft_out["label"] if ft_out else None,
             "agree": (ft_out["label"] == zs_out["label"]) if ft_out else None}
+
+
+
+@app.get("/", include_in_schema=False)
+def root():
+    """Send the bare URL somewhere useful.
+
+    A FastAPI service has no route at / by default, so the deployment URL
+    that goes in the README returns 404 to anyone who just clicks it.
+    """
+    from fastapi.responses import RedirectResponse
+
+    return RedirectResponse(url="/docs")
