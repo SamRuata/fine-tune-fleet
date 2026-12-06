@@ -499,3 +499,65 @@ The good owed to a reader of this report is an accurate picture of what was meas
 
 **Lal Ruata** — sole contributor. Dataset pipeline and leakage controls; zero-shot baseline and its calibration analysis; four-configuration fine-tuning sweep; quantization study for both models; FastAPI service, one-slot registry, and Render deployment; Supabase schema, migrations and access controls; 42-test suite and GitHub Actions CI; model publication and card; this documentation; and the recorded presentation.
 
+
+
+---
+---
+
+# Product 6B — FleetDeck
+
+The customer-facing tier of FineTuneFleet: a Streamlit dashboard that turns the leaderboard above into an answer a non-technical manager can repeat in a meeting.
+
+## Deliverables
+
+| | |
+|---|---|
+| **GitHub** | https://github.com/SamRuata/fine-tune-fleet (same repository; the dashboard lives in `ui/`) |
+| **Streamlit Cloud** | https://fine-tune-fleet-3kq8gsts8d7zsacpxfa5sv.streamlit.app/ |
+| **Render service it targets** | https://fine-tune-fleet.onrender.com |
+| **Supabase project reference** | `krtzvhgmduagjwgohlyn` |
+| **Deployment reflection** | [below](#deployment-reflection) |
+
+The deployed dashboard was verified against the **deployed** Render service and the **live** Supabase project, not a local copy of either. `API_BASE_URL` in the Streamlit Cloud secrets manager points at `https://fine-tune-fleet.onrender.com`; there is no localhost fallback anywhere in `ui/app.py`, and a missing secret produces a visible error rather than a silent default.
+
+## The five tabs
+
+| tab | what it does |
+|---|---|
+| **Concepts** | LaTeX comparison of masked LM, causal LM, span corruption, and contrastive pre-training, with a task-suitability matrix and an honest statement of when prompting a large model beats fine-tuning a small one |
+| **Try It** | Sends the customer's own message to both models and renders the results side by side with each model's latency. Every call is logged server-side to `predictions` |
+| **Experiment Leaderboard** | Live `SELECT` on `experiments` with the anon key, sortable, with the 95% bootstrap confidence interval beside every headline metric and overlapping intervals flagged *tied with best* |
+| **Cost & Latency** | Posts a fixed 8-message batch, reads server-measured latency back from the prediction log, and compares it against an estimated frontier-LLM cost with every assumption on the same screen as the number |
+| **Model Card** | Live values from `/version`, plus intended use, training data, limitations, and foreseeable misuse |
+
+## Secrets
+
+Three values, read only from `st.secrets`: `API_BASE_URL`, `SUPABASE_URL`, `SUPABASE_ANON_KEY` (plus `TARGET_ENVIRONMENT`). Locally they live in `.streamlit/secrets.toml`, which `.gitignore` excludes; in production they live in the Streamlit Cloud secrets manager. `secrets.toml.example` in the repository root shows the shape with no real values in it.
+
+**No key is committed.** `.github/workflows/ci.yml` fails the build if a `.env` or `secrets.toml` ever becomes tracked.
+
+**The `service_role` key does not exist in this tier.** It appears only in the local `.env` and in Render's environment variables. The key this dashboard carries is `anon`, which `002_grants.sql` restricts to `SELECT` on `experiments` — it holds no grant on `documents` or on `predictions` and could not read them if the code asked.
+
+## Tier boundary, verified
+
+**This tier loads no model weights.** `requirements.txt` at the repository root — the file Streamlit Cloud installs from — contains `streamlit`, `requests`, `supabase`, `pandas`, `pyarrow` and nothing else. There is no `torch`, no `transformers`, no `accelerate`. Every prediction crosses the network to FastAPI via `requests.post`; `ui/app.py` contains no model class, no tokenizer, and no checkpoint path.
+
+**This tier issues no SQL writes.** Its only database call is a single `.select()` on `experiments`. There is no `.insert()`, `.update()`, `.upsert()` or `.delete()` anywhere in `ui/app.py`. Every write to Supabase — the prediction log included — happens server-side in `api/main.py` under `service_role`.
+
+One decision deserves naming because it was the tempting shortcut. The Cost & Latency tab needs latency sourced from the prediction log, and the easy route was to grant `anon` read access to `predictions`. That would put the whole request log behind a key that ships to every browser. Instead the API aggregates server-side and exposes only summary statistics at `GET /latency_summary`. The dashboard gets its numbers; the raw log never leaves the data layer. A read-only key that can read everything is not read-only in the sense that matters.
+
+## Failing honestly
+
+Render's free tier sleeps, and waking it takes roughly 25–35 seconds. That is not an outage and the dashboard does not report it as one.
+
+On any failure, `ui/app.py` probes `/healthz` — which touches neither model nor database and answers in milliseconds even mid-load — and uses the result to tell the two apart. A healthy `/healthz` alongside a failed `/predict` means the container is awake and loading weights, and the user is told to wait and shown a retry button. An unreachable `/healthz` means the service is genuinely down, and the user is told that instead, along with the URL being targeted. Either way the retry button reruns the script in place; no page reload is needed, and the dashboard recovers as soon as the service answers.
+
+**No stale or fabricated prediction is ever rendered as live.** Results are produced only by a successful round trip and are stamped with the time they were received. When a call fails, the dashboard shows the error in the result's place rather than leaving a previous answer on screen.
+
+## Deployment reflection
+
+**The customer's question — cheaper, faster, good enough?** Yes on all three. At 54 million messages a month the Cost & Latency tab puts the fine-tuned model at roughly **$24** of CPU against roughly **$10,800** to send every message to a frontier API. It answers in about **80 ms** on the deployed service against **711 ms** for the untrained baseline. And the leaderboard scores it **0.980 macro-F1, 95% interval 0.963–0.992**, against **0.629** for the baseline — intervals nowhere near overlapping.
+
+**Presentation choices.** The leaderboard shows a confidence interval beside every score and flags runs whose intervals overlap the leader as *tied with best*. The alternative — a clean ranked table, one number per run — looks far more decisive, and I nearly built it. It would have been misleading: the top two configurations differ by **0.0001** macro-F1 on 773 validation messages, which is noise. A bare ranking manufactures a winner out of a tie, and a manager repeating "config A beat config B" would be repeating something the evidence does not support.
+
+**Worldview.** The number I wanted to leave off sits on the Model Card tab: this model wrongly flags about **1 message in 135**. Every other figure argues for deploying it; that one says what deploying it costs — at this volume, roughly 349,000 legitimate messages a month blocked, invisible to the people who sent them. *"For which of you, desiring to build a tower, does not first sit down and count the cost?"* (Luke 14:28). A recommendation that counts only the savings is not an estimate, it is a sales pitch. So it stayed.
