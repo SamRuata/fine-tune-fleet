@@ -1,0 +1,20 @@
+# Streamlit Community Cloud installs from this file at the repository root.
+#
+# Note what is NOT here: torch, transformers, accelerate. The interface tier
+# loads no model weights -- every prediction crosses the network to the
+# FastAPI service. If this file ever needs torch, the tier boundary has been
+# broken.
+#
+# The API's own dependencies live in api/requirements.txt and are installed
+# separately on Render.
+
+streamlit==1.38.0
+requests==2.32.3
+supabase==2.7.4
+pandas==2.2.2
+
+# Pinned below 18 on purpose: pyarrow 18+ requires NumPy 2, and the training
+# environment in this same repository pins numpy==1.26.4 for torch 2.4.1.
+# Without this pin, running the dashboard locally in the project venv fails
+# on import.
+pyarrow==17.0.0
